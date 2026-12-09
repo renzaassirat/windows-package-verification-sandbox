@@ -1,0 +1,1233 @@
+name: Synthetic Windows guest launch preflight
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: synthetic-windows-guest-launch-preflight
+  cancel-in-progress: false
+
+jobs:
+  preflight:
+    if: >-
+      github.repository == 'renzaassirat/windows-package-verification-sandbox' &&
+      github.repository_id == '1489648690' &&
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      github.run_number == 1 &&
+      github.run_attempt == 1 &&
+      github.actor_id == vars.PREFLIGHT_OPERATOR_ID &&
+      github.sha == vars.PREFLIGHT_APPROVED_SHA &&
+      github.workflow_sha == vars.PREFLIGHT_APPROVED_SHA
+    runs-on: windows-2025
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: pwsh -NoLogo -NoProfile -NonInteractive -File {0}
+    env:
+      APPROVED_OPERATOR_ID: ${{ vars.PREFLIGHT_OPERATOR_ID }}
+      APPROVED_SHA: ${{ vars.PREFLIGHT_APPROVED_SHA }}
+      STAGE_SUPPORT: |
+        Set-StrictMode -Version Latest
+        $ErrorActionPreference='Stop'
+        $ProgressPreference='SilentlyContinue'
+        $WarningPreference='Stop'
+        $repo='renzaassirat/windows-package-verification-sandbox'
+        $ref="$repo/.github/workflows/guest-launch-preflight.yml@refs/heads/main"
+        if ($env:GITHUB_REPOSITORY -cne $repo -or $env:GITHUB_REPOSITORY_ID -cne '1489648690' -or
+            $env:GITHUB_WORKFLOW_REF -cne $ref -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+            $env:GITHUB_REF -cne 'refs/heads/main' -or
+            $env:GITHUB_RUN_NUMBER -cne '1' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+            $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+            $env:APPROVED_OPERATOR_ID -notmatch '^[1-9][0-9]*$' -or
+            $env:GITHUB_ACTOR_ID -cne $env:APPROVED_OPERATOR_ID -or
+            $env:GITHUB_TRIGGERING_ACTOR -cne $env:GITHUB_ACTOR -or
+            $env:APPROVED_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+            $env:GITHUB_SHA -cne $env:APPROVED_SHA -or $env:GITHUB_WORKFLOW_SHA -cne $env:APPROVED_SHA -or
+            $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+            $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cne 'win25' -or
+            $env:ImageVersion -notmatch '^[0-9][0-9.]{3,31}$' -or
+            -not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -cne 'Core') {
+          throw 'ADMISSION_REFUSED'
+        }
+        $utf8=[Text.UTF8Encoding]::new($false,$true)
+        $partLengths=@(10154,13008,12097,10809)
+        $partHashes=@(
+          '0a76ee5b231b40fc9757ef9faf919df74f3210145160060729ddb87ca82b10a4'
+          '6096543654cf9c73e24e881dbe52eee6722d9109414da74183b33593197f8062'
+          '471827fa05a2ae91c563bffa28086fba85ad5de0577c9f7b66a0eb84cb738443'
+          '2982dcf516c38bd8ce26168b16ebdb5b50fb9db1395ebb37446b255b46c9b33f'
+        )
+        function Get-StageHash([byte[]]$Bytes) {
+          [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($Bytes)).ToLowerInvariant()
+        }
+        function Assert-Part([int]$Ordinal,[byte[]]$Bytes) {
+          if ($Ordinal -lt 1 -or $Ordinal -gt $partLengths.Count -or
+              $Bytes.Length -ne $partLengths[$Ordinal-1] -or
+              (Get-StageHash $Bytes) -cne $partHashes[$Ordinal-1]) { throw 'SOURCE_PART_MISMATCH' }
+        }
+        function Get-StageItem([string]$Path,[bool]$Directory) {
+          $item=Get-Item -LiteralPath $Path -Force -ErrorAction Stop
+          if ($item.FullName -ine $Path -or $item.PSIsContainer -ne $Directory -or
+              ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw 'SOURCE_STAGE_PATH_REFUSED'
+          }
+          $item
+        }
+        function Get-StageId([string]$Path) {
+          $fsutil=Join-Path ([Environment]::SystemDirectory) 'fsutil.exe'
+          $answer=@(& $fsutil file queryfileid $Path 2>&1)
+          $code=$LASTEXITCODE
+          $matches=[regex]::Matches(($answer -join ' '),'(?i)(?<![0-9a-f])0x[0-9a-f]{32}(?![0-9a-f])')
+          if ($code -ne 0 -or $matches.Count -ne 1) { throw 'SOURCE_STAGE_ID_UNVERIFIED' }
+          $matches[0].Value.ToLowerInvariant()
+        }
+        $base=[IO.Path]::GetFullPath($env:RUNNER_TEMP)
+        if ($base -ine $env:RUNNER_TEMP -or $base -notmatch '^[A-Za-z]:\\[^\\]' -or
+            $base -eq [IO.Path]::GetPathRoot($base)) { throw 'SOURCE_STAGE_BASE_REFUSED' }
+        $ancestor=Get-StageItem $base $true
+        while ($null -ne $ancestor.Parent) {
+          $ancestor=Get-StageItem $ancestor.Parent.FullName $true
+        }
+        $runPrefix='guest-source-'+$env:GITHUB_RUN_ID+'-'
+        function Confirm-Stage {
+          if ([string]::IsNullOrEmpty($env:STAGE_LEAF) -or
+              $env:STAGE_LEAF -cnotmatch ('^'+[regex]::Escape($runPrefix)+'[a-z0-9]{8}\.[a-z0-9]{3}$') -or
+              $env:STAGE_BASE_ID -cnotmatch '^0x[0-9a-f]{32}$' -or
+              $env:STAGE_DIR_ID -cnotmatch '^0x[0-9a-f]{32}$') { throw 'SOURCE_STAGE_BINDING_REFUSED' }
+          $path=[IO.Path]::Combine($base,$env:STAGE_LEAF)
+          [void](Get-StageItem $path $true)
+          if ((Get-StageId $base) -cne $env:STAGE_BASE_ID -or
+              (Get-StageId $path) -cne $env:STAGE_DIR_ID) { throw 'SOURCE_STAGE_ID_CHANGED' }
+          $path
+        }
+        function Confirm-Inventory([string]$Path,[int]$Count) {
+          $actual=@(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop |
+            Sort-Object -Property Name)
+          if ($actual.Count -ne $Count) { throw 'SOURCE_STAGE_INVENTORY' }
+          for ($i=0;$i -lt $Count;$i++) {
+            $name='part-'+($i+1)+'.txt'
+            if ($actual[$i].Name -cne $name) { throw 'SOURCE_STAGE_ORDER' }
+            [void](Get-StageItem ([IO.Path]::Combine($Path,$name)) $false)
+          }
+        }
+        function Write-StagePart([int]$Ordinal,[string]$Literal) {
+          $stage=Confirm-Stage
+          Confirm-Inventory $stage ($Ordinal-1)
+          $lines=$Literal.Replace("`r`n","`n").Split([char]10)
+          $sourceLines=foreach ($line in $lines) {
+            if ($line -cnotmatch '^>[ -~]*$') { throw 'SOURCE_LITERAL_REFUSED' }
+            $line.Substring(1)
+          }
+          $bytes=$utf8.GetBytes(($sourceLines -join "`n")+"`n")
+          Assert-Part $Ordinal $bytes
+          $name='part-'+$Ordinal+'.txt'
+          $handle=[IO.File]::Open([IO.Path]::Combine($stage,$name),'CreateNew','Write','None')
+          try { $handle.Write($bytes,0,$bytes.Length) } finally { $handle.Dispose() }
+          [void](Confirm-Stage)
+          Confirm-Inventory $stage $Ordinal
+        }
+    steps:
+      - name: Admit and allocate staging
+        id: stage
+        run: |
+          try {
+          . ([scriptblock]::Create($env:STAGE_SUPPORT))
+          $parentId=Get-StageId $base
+          $oldTemp=$env:TEMP
+          $oldTmp=$env:TMP
+          try {
+            $env:TEMP=$base
+            $env:TMP=$base
+            if ([IO.Path]::GetTempPath().TrimEnd('\') -ine $base) { throw 'SOURCE_STAGE_TEMP_REFUSED' }
+            $created=[IO.Directory]::CreateTempSubdirectory($runPrefix)
+          } finally {
+            $env:TEMP=$oldTemp
+            $env:TMP=$oldTmp
+          }
+          if ($created.Parent.FullName -ine $base -or
+              $created.Name -cnotmatch ('^'+[regex]::Escape($runPrefix)+'[a-z0-9]{8}\.[a-z0-9]{3}$')) {
+            throw 'SOURCE_STAGE_CREATION_REFUSED'
+          }
+          $env:STAGE_LEAF=$created.Name
+          $env:STAGE_BASE_ID=$parentId
+          $env:STAGE_DIR_ID=Get-StageId (Get-StageItem $created.FullName $true).FullName
+          $stage=Confirm-Stage
+          Confirm-Inventory $stage 0
+          [IO.File]::AppendAllLines($env:GITHUB_OUTPUT,[string[]]@(
+            'leaf='+$env:STAGE_LEAF
+            'base_id='+$env:STAGE_BASE_ID
+            'dir_id='+$env:STAGE_DIR_ID
+          ),$utf8)
+          } catch {
+            [Console]::WriteLine('evidence {"Status":"STOP","FirstFailure":"SOURCE_STAGE_INIT"}')
+            exit 2
+          }
+      - name: Stage source part 1
+        env:
+          STAGE_LEAF: ${{ steps.stage.outputs.leaf }}
+          STAGE_BASE_ID: ${{ steps.stage.outputs.base_id }}
+          STAGE_DIR_ID: ${{ steps.stage.outputs.dir_id }}
+        run: |
+          try {
+          . ([scriptblock]::Create($env:STAGE_SUPPORT))
+          $literal=@'
+          >Set-StrictMode -Version Latest
+          >$ErrorActionPreference = 'Stop'
+          >$ProgressPreference = 'SilentlyContinue'
+          >$VerbosePreference = 'SilentlyContinue'
+          >$DebugPreference = 'SilentlyContinue'
+          >$InformationPreference = 'SilentlyContinue'
+          >$WarningPreference = 'Stop'
+          >
+          >$result = [ordered]@{
+          >  Status='STOP'; FirstFailure=$null; NativeError=$null
+          >  RunId=$null; RunNumber=$null; Attempt=$null; Revision=$null; ImageVersion=$null
+          >  Rights='NOT_TESTED'; GuestAccount='NOT_CREATED'; GuestToken='NOT_TESTED'
+          >  Profile='NOT_ATTEMPTED'; Objects=@(); DaclPreparation='NOT_TESTED'
+          >  Launch='NOT_ATTEMPTED'; LaunchCount=0; ImageBeforeResume=$false
+          >  TokenBeforeResume=$false; JobAtCreation=$false; ExplicitHandles=$false
+          >  Resumed=$false; NativeExitCode=$null; Termination='NOT_STARTED'
+          >  Capture='NOT_TESTED'; CaptureLimitBytesPerChannel=4096
+          >  MutationEvidence=@(); Cleanup=@(); ActualNuGetDiscoveryLifetime='NOT_TESTED'
+          >}
+          >$stage = 'ADMISSION'
+          >$cleanup = [Collections.Generic.List[string]]::new()
+          >$owned = [Collections.Generic.List[object]]::new()
+          >$base = $root = $sealed = $scratch = $marker = $profilePath = $null
+          >$profileRecord = $null
+          >$accountName = $accountSid = $secret = $rights = $null
+          >$token = $hive = [IntPtr]::Zero
+          >$workspaceAttempted = $false
+          >$profileAttempted = $false
+          >$launch = $null
+          >$ready = $false
+          >
+          >function Read-Descriptor([string]$Path, [bool]$Directory) {
+          >  if ($Directory) {
+          >    $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.DirectoryInfo]::new($Path))
+          >  } else {
+          >    $acl = [IO.FileSystemAclExtensions]::GetAccessControl([IO.FileInfo]::new($Path))
+          >  }
+          >  return $acl.GetSecurityDescriptorSddlForm('Owner,Access')
+          >}
+          >
+          >function Record-Object([string]$Label, [string]$Path, [bool]$Directory) {
+          >  $record = [pscustomobject]@{
+          >    Label=$Label; Path=$Path; Directory=$Directory
+          >    Identity=[ProbeNative]::Identity($Path,$Directory)
+          >    Descriptor=(Read-Descriptor $Path $Directory)
+          >  }
+          >  $owned.Add($record)
+          >  return $record
+          >}
+          >
+          >function Confirm-Object($Record) {
+          >  if ([ProbeNative]::Identity($Record.Path,$Record.Directory) -cne $Record.Identity -or
+          >      (Read-Descriptor $Record.Path $Record.Directory) -cne $Record.Descriptor) {
+          >    throw 'OBJECT_IDENTITY_OR_DACL_CHANGED'
+          >  }
+          >}
+          >
+          >function New-SealedDirectory([string]$Label, [string]$Path, $GuestSid, [bool]$Writable) {
+          >  [ProbeNative]::CreateDirectoryExclusive($Path)
+          >  $before = [ProbeNative]::Identity($Path,$true)
+          >  $admins = [Security.Principal.SecurityIdentifier]::new('S-1-5-32-544')
+          >  $system = [Security.Principal.SecurityIdentifier]::new('S-1-5-18')
+          >  $acl = [Security.AccessControl.DirectorySecurity]::new()
+          >  $acl.SetOwner($admins)
+          >  $acl.SetAccessRuleProtection($true,$false)
+          >  foreach ($sid in @($admins,$system)) {
+          >    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          >      $sid,'FullControl','ContainerInherit,ObjectInherit','None','Allow'))
+          >  }
+          >  $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          >    $GuestSid,'ReadAndExecute','ContainerInherit,ObjectInherit','None','Allow'))
+          >  if ($Writable) {
+          >    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          >      $GuestSid,'CreateFiles,CreateDirectories','None','None','Allow'))
+          >    $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          >      $GuestSid,'Modify','ContainerInherit,ObjectInherit','InheritOnly','Allow'))
+          >  }
+          >  $d = [IO.DirectoryInfo]::new($Path)
+          >  [IO.FileSystemAclExtensions]::SetAccessControl($d,$acl)
+          >  $actual = [IO.FileSystemAclExtensions]::GetAccessControl($d)
+          >  if (-not $actual.AreAccessRulesProtected -or
+          >      $actual.GetOwner([Security.Principal.SecurityIdentifier]).Value -cne $admins.Value -or
+          >      $actual.GetSecurityDescriptorSddlForm('Access') -cne
+          >        $acl.GetSecurityDescriptorSddlForm('Access') -or
+          >      [ProbeNative]::Identity($Path,$true) -cne $before) {
+          >    throw 'DACL_PREPARATION_NOT_VERIFIED'
+          >  }
+          >  [void](Record-Object $Label $Path $true)
+          >}
+          >
+          >function Confirm-WorkspaceInventory {
+          >  # Validate the whole inventory before deleting its first entry.
+          >  if ($owned.Count -ne 4) { throw 'WORKSPACE_INVENTORY_INCOMPLETE' }
+          >  $expected = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+          >  foreach ($entry in $owned) {
+          >    Confirm-Object $entry
+          >    if ($entry.Path -cne $root) { [void]$expected.Add($entry.Path) }
+          >  }
+          >  foreach ($dir in @($root,$sealed,$scratch)) {
+          >    foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($dir)) {
+          >      if (-not $expected.Remove($path)) { throw 'UNOWNED_WORKSPACE_ENTRY' }
+          >    }
+          >  }
+          >  if ($expected.Count) { throw 'RECORDED_WORKSPACE_ENTRY_MISSING' }
+          >}
+          >
+          >function Confirm-ProfileInventory {
+          >  # Inventory without following reparse entries. Accept only a
+          >  # resolved link whose final target is inside this owned profile.
+          >  $pending = [Collections.Generic.Queue[string]]::new()
+          >  $pending.Enqueue($profilePath)
+          >  $count = 0
+          >  while ($pending.Count) {
+          >    $p = $pending.Dequeue()
+          >    foreach ($entry in [IO.DirectoryInfo]::new($p).EnumerateFileSystemInfos()) {
+          >      if (++$count -gt 4096) { throw 'PROFILE_INVENTORY_LIMIT' }
+          >      if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+          >        $target = $entry.ResolveLinkTarget($true)
+          >        if ($null -eq $target -or
+          >            -not $target.FullName.StartsWith($profilePath+'\',[StringComparison]::OrdinalIgnoreCase)) {
+          >          throw 'PROFILE_LINK_OUTSIDE_OWNED_ROOT'
+          >        }
+          >      } elseif ($entry -is [IO.DirectoryInfo]) {
+          >        $pending.Enqueue($entry.FullName)
+          >      }
+          >    }
+          >  }
+          >  return $count
+          >}
+          >
+          >try {
+          >  $repo = 'renzaassirat/windows-package-verification-sandbox'
+          >  $ref = "$repo/.github/workflows/guest-launch-preflight.yml@refs/heads/main"
+          >  if ($env:GITHUB_REPOSITORY -cne $repo -or $env:GITHUB_REPOSITORY_ID -cne '1489648690' -or
+          >      $env:GITHUB_WORKFLOW_REF -cne $ref -or $env:GITHUB_EVENT_NAME -cne 'workflow_dispatch' -or
+          >      $env:GITHUB_REF -cne 'refs/heads/main' -or
+          >      $env:GITHUB_RUN_NUMBER -cne '1' -or $env:GITHUB_RUN_ATTEMPT -cne '1' -or
+          >      $env:GITHUB_RUN_ID -notmatch '^[1-9][0-9]*$' -or
+          >      $env:APPROVED_OPERATOR_ID -notmatch '^[1-9][0-9]*$' -or
+          >      $env:GITHUB_ACTOR_ID -cne $env:APPROVED_OPERATOR_ID -or
+          >      $env:GITHUB_TRIGGERING_ACTOR -cne $env:GITHUB_ACTOR -or
+          >      $env:APPROVED_SHA -cnotmatch '^[0-9a-f]{40}$' -or
+          >      $env:GITHUB_SHA -cne $env:APPROVED_SHA -or
+          >      $env:GITHUB_WORKFLOW_SHA -cne $env:APPROVED_SHA -or
+          >      $env:RUNNER_ENVIRONMENT -cne 'github-hosted' -or $env:RUNNER_OS -cne 'Windows' -or
+          >      $env:RUNNER_ARCH -cne 'X64' -or $env:ImageOS -cne 'win25' -or
+          >      $env:ImageVersion -notmatch '^[0-9][0-9.]{3,31}$' -or
+          >      -not [Environment]::Is64BitProcess -or $PSVersionTable.PSEdition -cne 'Core') {
+          >    throw 'ADMISSION_REFUSED'
+          >  }
+          >  $result.RunId=$env:GITHUB_RUN_ID
+          >  $result.RunNumber=1
+          >  $result.Attempt=1
+          >  $result.Revision=$env:APPROVED_SHA
+          >  $result.ImageVersion=$env:ImageVersion
+          >
+          >  $stage = 'HELPER_COMPILE'
+          >  Add-Type -WarningAction Stop -TypeDefinition @'
+          >using System;
+          >using System.Collections.Generic;
+          >using System.ComponentModel;
+          >using System.Diagnostics;
+          >using System.IO;
+          >using System.IO.Pipes;
+          >using System.Runtime.InteropServices;
+          >using System.Security.Principal;
+          >using System.Text;
+          >using System.Threading.Tasks;
+          >using Microsoft.Win32.SafeHandles;
+          >
+          >public static class ProbeNative
+          >{
+          >    const string K = "kernel32.dll", A = "advapi32.dll", U = "userenv.dll";
+          >
+          >    [StructLayout(LayoutKind.Sequential)] struct Luid { public uint Low; public int High; }
+          >    [StructLayout(LayoutKind.Sequential)] struct Priv { public uint Count; public Luid Id; public uint Flags; }
+          >    [StructLayout(LayoutKind.Sequential, CharSet=CharSet.Unicode)]
+          >    public struct Profile
+          >    {
+          >        public uint Size, Flags;
+          >        public string User, Path, Default, Server, Policy;
+          >        public IntPtr Hive;
+          >    }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct User23 { public IntPtr Name, FullName, Comment; public uint Flags; public IntPtr Sid; }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct FileData
+          >    {
+          >        public uint Flags, CreatedLo, CreatedHi, AccessLo, AccessHi, WriteLo, WriteHi;
+          >        public uint Volume, SizeHi, SizeLo, Links, IndexHi, IndexLo;
+          >    }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct BasicLimit
+          >    {
+          >        public long Process, Job;
+          >        public uint Flags;
+          >        public UIntPtr Min, Max;
+          >        public uint Count;
+          >        public UIntPtr Affinity;
+          >        public uint Priority, Schedule;
+          >    }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct Limit
+          >    {
+          >        public BasicLimit Basic;
+          >        public ulong Read, Write, Other, ReadBytes, WriteBytes, OtherBytes;
+          >        public UIntPtr ProcessMemory, JobMemory, PeakProcessMemory, PeakJobMemory;
+          >    }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct Accounting
+          >    {
+          >        public long User, Kernel, PeriodUser, PeriodKernel;
+          >        public uint Faults, Total, Active, Terminated;
+          >    }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct Startup
+          >    {
+          >        public uint Size;
+          >        public IntPtr Reserved, Desktop, Title;
+          >        public uint X, Y, XSize, YSize, XChars, YChars, Fill, Flags;
+          >        public ushort Show, BufferSize;
+          >        public IntPtr Buffer, Input, Output, Error;
+          >    }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct StartupEx { public Startup Data; public IntPtr Attributes; }
+          >    [StructLayout(LayoutKind.Sequential)]
+          >    struct ProcessInfo { public IntPtr Process, Thread; public uint Pid, Tid; }
+          >
+          >    public sealed class Outcome
+          >    {
+          >        public string State="NOT_CREATED", Failure, Capture="NOT_TESTED";
+          >        public int? Error;
+          >        public uint? Exit;
+          >        public bool Image, Token, Job, Handles, Resumed;
+          >        public string[] Labels=Array.Empty<string>();
+          >        public readonly List<string> Closeout=new List<string>();
+          >    }
+          >
+          >    [DllImport(K)] static extern IntPtr GetCurrentProcess();
+          >    [DllImport(K, SetLastError=true)] public static extern bool CloseHandle(IntPtr h);
+          >    [DllImport(A, SetLastError=true)] static extern bool OpenProcessToken(IntPtr process,uint access,out IntPtr token);
+          >    [DllImport(A, SetLastError=true)] static extern bool GetTokenInformation(IntPtr token,int kind,IntPtr buffer,int size,out int used);
+          '@
+          Write-StagePart 1 $literal
+          } catch {
+            [Console]::WriteLine('evidence {"Status":"STOP","FirstFailure":"SOURCE_STAGE_PART_1"}')
+            exit 2
+          }
+      - name: Stage source part 2
+        env:
+          STAGE_LEAF: ${{ steps.stage.outputs.leaf }}
+          STAGE_BASE_ID: ${{ steps.stage.outputs.base_id }}
+          STAGE_DIR_ID: ${{ steps.stage.outputs.dir_id }}
+        run: |
+          try {
+          . ([scriptblock]::Create($env:STAGE_SUPPORT))
+          $literal=@'
+          >    [DllImport(A, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern bool LookupPrivilegeValueW(string machine,string name,out Luid id);
+          >    [DllImport(A, SetLastError=true)] static extern bool AdjustTokenPrivileges(IntPtr token,bool disable,ref Priv next,int size,IntPtr prior,IntPtr returned);
+          >    [DllImport(A, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    public static extern bool LogonUserW(string name,string domain,IntPtr password,uint kind,uint provider,out IntPtr token);
+          >    [DllImport(U, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    public static extern bool LoadUserProfileW(IntPtr token,ref Profile profile);
+          >    [DllImport(U, SetLastError=true)] public static extern bool UnloadUserProfile(IntPtr token,IntPtr hive);
+          >    [DllImport(U, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern bool GetUserProfileDirectoryW(IntPtr token,StringBuilder path,ref uint size);
+          >    [DllImport(U, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    public static extern bool DeleteProfileW(string sid,string path,string machine);
+          >    [DllImport("netapi32.dll", CharSet=CharSet.Unicode)]
+          >    static extern uint NetUserGetInfo(string machine,string name,uint level,out IntPtr buffer);
+          >    [DllImport("netapi32.dll")] static extern uint NetApiBufferFree(IntPtr buffer);
+          >    [DllImport(K, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern bool CreateDirectoryW(string path,IntPtr security);
+          >    [DllImport(K, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern uint GetFileAttributesW(string path);
+          >    [DllImport(K, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern SafeFileHandle CreateFileW(string path,uint access,uint share,IntPtr security,uint disposition,uint flags,IntPtr template);
+          >    [DllImport(K, SetLastError=true)]
+          >    static extern bool GetFileInformationByHandle(SafeFileHandle handle,out FileData data);
+          >    [DllImport(K, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern uint GetFinalPathNameByHandleW(SafeFileHandle handle,StringBuilder path,uint length,uint flags);
+          >    [DllImport(K, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern IntPtr CreateJobObjectW(IntPtr security,string name);
+          >    [DllImport(K, SetLastError=true)]
+          >    static extern bool SetInformationJobObject(IntPtr job,int kind,ref Limit data,int size);
+          >    [DllImport(K, SetLastError=true)]
+          >    static extern bool QueryInformationJobObject(IntPtr job,int kind,out Accounting data,int size,IntPtr returned);
+          >    [DllImport(K, SetLastError=true)]
+          >    static extern bool InitializeProcThreadAttributeList(IntPtr list,int count,uint flags,ref IntPtr size);
+          >    [DllImport(K, SetLastError=true)]
+          >    static extern bool UpdateProcThreadAttribute(IntPtr list,uint flags,IntPtr attribute,IntPtr value,UIntPtr size,IntPtr prior,IntPtr returned);
+          >    [DllImport(K)] static extern void DeleteProcThreadAttributeList(IntPtr list);
+          >    [DllImport(A, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern bool CreateProcessAsUserW(IntPtr token,string image,StringBuilder command,
+          >        IntPtr processSecurity,IntPtr threadSecurity,bool inherit,uint flags,IntPtr environment,
+          >        string cwd,ref StartupEx startup,out ProcessInfo process);
+          >    [DllImport(K, CharSet=CharSet.Unicode, ExactSpelling=true, SetLastError=true)]
+          >    static extern bool QueryFullProcessImageNameW(IntPtr process,uint flags,StringBuilder name,ref uint size);
+          >    [DllImport(K, SetLastError=true)] static extern bool IsProcessInJob(IntPtr process,IntPtr job,out bool member);
+          >    [DllImport(K, SetLastError=true)] static extern bool GetHandleInformation(IntPtr handle,out uint flags);
+          >    [DllImport(K, SetLastError=true)]
+          >    static extern bool DuplicateHandle(IntPtr from,IntPtr handle,IntPtr to,out IntPtr copy,uint access,bool inherit,uint flags);
+          >    [DllImport("kernelbase.dll", ExactSpelling=true)] static extern bool CompareObjectHandles(IntPtr a,IntPtr b);
+          >    [DllImport(K, SetLastError=true)] static extern uint ResumeThread(IntPtr thread);
+          >    [DllImport(K, SetLastError=true)] static extern uint WaitForSingleObject(IntPtr handle,uint timeout);
+          >    [DllImport(K, SetLastError=true)] static extern bool GetExitCodeProcess(IntPtr process,out uint code);
+          >    [DllImport(K, SetLastError=true)] static extern bool TerminateJobObject(IntPtr job,uint code);
+          >    [DllImport(K, SetLastError=true)] static extern bool TerminateProcess(IntPtr process,uint code);
+          >
+          >    static void Need(bool ok,string code)
+          >    {
+          >        if (!ok) throw new Win32Exception(Marshal.GetLastWin32Error(),code);
+          >    }
+          >
+          >    public static void CreateDirectoryExclusive(string path) =>
+          >        Need(CreateDirectoryW(path,IntPtr.Zero),"EXCLUSIVE_DIRECTORY_CREATE");
+          >
+          >    public static bool Absent(string path)
+          >    {
+          >        uint flags=GetFileAttributesW(path);
+          >        int error=Marshal.GetLastWin32Error();
+          >        if (flags!=uint.MaxValue) return false;
+          >        if (error==2) return true;
+          >        throw new Win32Exception(error,"ABSENCE_NOT_VERIFIED");
+          >    }
+          >
+          >    public static string Identity(string path,bool directory)
+          >    {
+          >        string full=Path.GetFullPath(path);
+          >        if (full.StartsWith(@"\\",StringComparison.Ordinal)) throw new IOException("NONLOCAL_PATH");
+          >        using var h=CreateFileW(full,0x80,7,IntPtr.Zero,3,0x02200000,IntPtr.Zero);
+          >        Need(!h.IsInvalid,"OBJECT_OPEN");
+          >        Need(GetFileInformationByHandle(h,out var d),"OBJECT_METADATA");
+          >        var actual=new StringBuilder(32768);
+          >        uint n=GetFinalPathNameByHandleW(h,actual,(uint)actual.Capacity,0);
+          >        Need(n>0&&n<actual.Capacity,"OBJECT_CANONICAL_PATH");
+          >        if ((d.Flags&0x400)!=0||((d.Flags&0x10)!=0)!=directory||
+          >            (!directory&&d.Links!=1)||
+          >            !string.Equals(actual.ToString(),@"\\?\"+full,StringComparison.OrdinalIgnoreCase))
+          >            throw new IOException("OBJECT_IDENTITY_REFUSED");
+          >        return $"{d.Volume:x8}:{d.IndexHi:x8}{d.IndexLo:x8}:{d.CreatedHi:x8}{d.CreatedLo:x8}";
+          >    }
+          >
+          >    public static string AccountSid(string name)
+          >    {
+          >        uint rc=NetUserGetInfo(null,name,23,out var buffer);
+          >        if (rc==2221) return null;
+          >        if (rc!=0) throw new Win32Exception((int)rc,"ACCOUNT_READBACK");
+          >        try
+          >        {
+          >            var user=Marshal.PtrToStructure<User23>(buffer);
+          >            if (user.Sid==IntPtr.Zero||!string.Equals(Marshal.PtrToStringUni(user.Name),name,StringComparison.OrdinalIgnoreCase))
+          >                throw new InvalidOperationException("ACCOUNT_IDENTITY_REFUSED");
+          >            return new SecurityIdentifier(user.Sid).Value;
+          >        }
+          >        finally { if (NetApiBufferFree(buffer)!=0) throw new InvalidOperationException("ACCOUNT_BUFFER_CLOSE"); }
+          >    }
+          >
+          >    public static string ProfilePath(IntPtr token)
+          >    {
+          >        uint size=32768;
+          >        var path=new StringBuilder((int)size);
+          >        Need(GetUserProfileDirectoryW(token,path,ref size),"PROFILE_PATH");
+          >        return path.ToString();
+          >    }
+          >
+          >    static T ReadToken<T>(IntPtr token,int kind,Func<IntPtr,int,T> read)
+          >    {
+          >        var p=Marshal.AllocHGlobal(65536);
+          >        try
+          >        {
+          >            Need(GetTokenInformation(token,kind,p,65536,out var used),"TOKEN_METADATA");
+          >            if (used<4||used>65536) throw new InvalidOperationException("TOKEN_SIZE");
+          >            return read(p,used);
+          >        }
+          >        finally { Marshal.FreeHGlobal(p); }
+          >    }
+          >    static int TokenInt(IntPtr token,int kind) => ReadToken(token,kind,(p,n)=>Marshal.ReadInt32(p));
+          >    static long Logon(IntPtr token) => ReadToken(token,10,(p,n)=>
+          >    {
+          >        if (n<16) throw new InvalidOperationException("TOKEN_STATISTICS_SIZE");
+          >        return Marshal.ReadInt64(p,8);
+          >    });
+          >
+          >    static uint? PrivilegeFlags(IntPtr token,Luid id) => ReadToken<uint?>(token,3,(p,n)=>
+          >    {
+          >        int count=Marshal.ReadInt32(p);
+          >        if (count<0||count>(n-4)/12) throw new InvalidOperationException("TOKEN_PRIVILEGES_SIZE");
+          >        for (int i=0;i<count;i++)
+          >        {
+          >            int k=4+12*i;
+          >            if (unchecked((uint)Marshal.ReadInt32(p,k))==id.Low&&Marshal.ReadInt32(p,k+4)==id.High)
+          >                return unchecked((uint)Marshal.ReadInt32(p,k+8));
+          >        }
+          >        return null;
+          >    });
+          >    static Luid Lookup(string name)
+          >    {
+          >        Need(LookupPrivilegeValueW(null,name,out var id),"PRIVILEGE_LOOKUP");
+          >        return id;
+          >    }
+          >
+          >    public sealed class Rights
+          >    {
+          >        IntPtr token;
+          >        readonly List<(string Name,Luid Id,bool Enabled)> saved=new List<(string,Luid,bool)>();
+          >        public string Missing;
+          >        public void Open()
+          >        {
+          >            Need(OpenProcessToken(GetCurrentProcess(),0x28,out token),"RUNNER_TOKEN");
+          >            foreach (var name in new[]{"SeIncreaseQuotaPrivilege","SeAssignPrimaryTokenPrivilege",
+          >                                        "SeBackupPrivilege","SeRestorePrivilege"})
+          >                if (PrivilegeFlags(token,Lookup(name))==null) { Missing=name; return; }
+          >            foreach (var name in new[]{"SeBackupPrivilege","SeRestorePrivilege"})
+          >            {
+          >                var id=Lookup(name);
+          >                bool enabled=(PrivilegeFlags(token,id).Value&2)!=0;
+          >                saved.Add((name,id,enabled));
+          >                if (!enabled) Set(id,true);
+          >            }
+          >        }
+          >        void Set(Luid id,bool enabled)
+          >        {
+          >            var state=new Priv{Count=1,Id=id,Flags=enabled?2u:0u};
+          >            bool ok=AdjustTokenPrivileges(token,false,ref state,0,IntPtr.Zero,IntPtr.Zero);
+          >            int code=Marshal.GetLastWin32Error();
+          >            if (!ok||code==1300) throw new Win32Exception(code,"TOKEN_LOCAL_PRIVILEGE_CHANGE");
+          >        }
+          >        public string[] Restore()
+          >        {
+          >            var issues=new List<string>();
+          >            if (token==IntPtr.Zero) return issues.ToArray();
+          >            for (int i=saved.Count-1;i>=0;i--)
+          >            {
+          >                var old=saved[i];
+          >                try
+          >                {
+          >                    var observed=PrivilegeFlags(token,old.Id);
+          >                    if (observed==null) throw new InvalidOperationException();
+          >                    if (((observed.Value&2)!=0)!=old.Enabled) Set(old.Id,old.Enabled);
+          >                    var final=PrivilegeFlags(token,old.Id);
+          >                    if (final==null||((final.Value&2)!=0)!=old.Enabled) throw new InvalidOperationException();
+          >                }
+          >                catch { issues.Add(old.Name=="SeBackupPrivilege"?"BACKUP_RESTORE_UNVERIFIED":"RESTORE_RESTORE_UNVERIFIED"); }
+          >            }
+          >            if (!CloseHandle(token)) issues.Add("RUNNER_TOKEN_CLOSE");
+          >            token=IntPtr.Zero;
+          >            return issues.ToArray();
+          >        }
+          >    }
+          >
+          >    public static bool Standard(IntPtr token,string sid)
+          >    {
+          >        using var id=new WindowsIdentity(token);
+          >        if (id.User==null||id.User.Value!=sid||TokenInt(token,20)!=0) return false;
+          >        var principal=new WindowsPrincipal(id);
+          >        if (principal.IsInRole(WindowsBuiltInRole.Administrator)||!principal.IsInRole(WindowsBuiltInRole.User)) return false;
+          >        if (id.Groups!=null)
+          >            foreach (var group in id.Groups) if (group.Value=="S-1-5-32-544") return false;
+          >        foreach (var name in new[]{"SeAssignPrimaryTokenPrivilege","SeImpersonatePrivilege",
+          >                                    "SeBackupPrivilege","SeRestorePrivilege","SeDebugPrivilege","SeTcbPrivilege"})
+          >            if (PrivilegeFlags(token,Lookup(name))!=null) return false;
+          >        return ReadToken(token,25,(p,n)=>n>=16&&Marshal.ReadIntPtr(p)!=IntPtr.Zero&&
+          >            new SecurityIdentifier(Marshal.ReadIntPtr(p)).Value=="S-1-16-8192");
+          >    }
+          >
+          >    static bool Inherited(IntPtr child,IntPtr original,bool expected)
+          >    {
+          >        bool ok=DuplicateHandle(child,original,GetCurrentProcess(),out var copy,0,false,2);
+          >        int error=Marshal.GetLastWin32Error();
+          >        if (!ok) return !expected&&error==6;
+          >        bool same=CompareObjectHandles(copy,original);
+          >        Need(CloseHandle(copy),"COMPARISON_HANDLE_CLOSE");
+          >        return expected?same:!same;
+          >    }
+          >
+          >    static byte[] Capture(AnonymousPipeServerStream pipe)
+          >    {
+          >        var bytes=new byte[4097];
+          >        int length=0;
+          >        while (length<bytes.Length)
+          >        {
+          >            int n=pipe.Read(bytes,length,bytes.Length-length);
+          >            if (n==0) return bytes.AsSpan(0,length).ToArray();
+          >            length+=n;
+          >        }
+          >        throw new InvalidDataException("CAPTURE_LIMIT_EXCEEDED");
+          >    }
+          >
+          >    public static Outcome Launch(IntPtr guest,string sid,string exe,string args,string cwd,string environment)
+          >    {
+          >        var r=new Outcome();
+          >        var p=new ProcessInfo();
+          >        IntPtr self=IntPtr.Zero,job=IntPtr.Zero,list=IntPtr.Zero,jobPtr=IntPtr.Zero,
+          >            std=IntPtr.Zero,env=IntPtr.Zero,desktop=IntPtr.Zero,childToken=IntPtr.Zero;
+          >        AnonymousPipeServerStream input=null,output=null,error=null,canary=null;
+          >        Task<byte[]> outTask=null,errTask=null;
+          >        bool initialized=false;
+          '@
+          Write-StagePart 2 $literal
+          } catch {
+            [Console]::WriteLine('evidence {"Status":"STOP","FirstFailure":"SOURCE_STAGE_PART_2"}')
+            exit 2
+          }
+      - name: Stage source part 3
+        env:
+          STAGE_LEAF: ${{ steps.stage.outputs.leaf }}
+          STAGE_BASE_ID: ${{ steps.stage.outputs.base_id }}
+          STAGE_DIR_ID: ${{ steps.stage.outputs.dir_id }}
+        run: |
+          try {
+          . ([scriptblock]::Create($env:STAGE_SUPPORT))
+          $literal=@'
+          >        string stage="SESSION";
+          >        try
+          >        {
+          >            Need(OpenProcessToken(GetCurrentProcess(),8,out self),"PARENT_SESSION_TOKEN");
+          >            if (TokenInt(self,12)!=TokenInt(guest,12)) throw new InvalidOperationException("CROSS_SESSION");
+          >
+          >            stage="JOB_SETUP";
+          >            job=CreateJobObjectW(IntPtr.Zero,null);
+          >            Need(job!=IntPtr.Zero,"JOB_CREATE");
+          >            var limit=new Limit{Basic=new BasicLimit{Flags=0x2008,Count=1}};
+          >            Need(SetInformationJobObject(job,9,ref limit,Marshal.SizeOf<Limit>()),"JOB_LIMITS");
+          >            var size=IntPtr.Zero;
+          >            InitializeProcThreadAttributeList(IntPtr.Zero,2,0,ref size);
+          >            if (size.ToInt64()<=0) throw new InvalidOperationException("ATTRIBUTE_SIZE");
+          >            list=Marshal.AllocHGlobal(size);
+          >            Need(InitializeProcThreadAttributeList(list,2,0,ref size),"ATTRIBUTE_LIST");
+          >            initialized=true;
+          >            jobPtr=Marshal.AllocHGlobal(IntPtr.Size);
+          >            Marshal.WriteIntPtr(jobPtr,job);
+          >            Need(UpdateProcThreadAttribute(list,0,new IntPtr(0x2000d),jobPtr,
+          >                (UIntPtr)IntPtr.Size,IntPtr.Zero,IntPtr.Zero),"JOB_AT_CREATION");
+          >
+          >            stage="PIPE_SETUP";
+          >            input=new AnonymousPipeServerStream(PipeDirection.Out,HandleInheritability.Inheritable,4096);
+          >            output=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable,4096);
+          >            error=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable,4096);
+          >            canary=new AnonymousPipeServerStream(PipeDirection.In,HandleInheritability.Inheritable,4096);
+          >            var allowed=new[]{input.ClientSafePipeHandle.DangerousGetHandle(),
+          >                output.ClientSafePipeHandle.DangerousGetHandle(),error.ClientSafePipeHandle.DangerousGetHandle()};
+          >            var excluded=canary.ClientSafePipeHandle.DangerousGetHandle();
+          >            std=Marshal.AllocHGlobal(3*IntPtr.Size);
+          >            for (int i=0;i<allowed.Length;i++)
+          >            {
+          >                Need(GetHandleInformation(allowed[i],out var flags)&&(flags&1)!=0,"ALLOWED_HANDLE");
+          >                Marshal.WriteIntPtr(std,i*IntPtr.Size,allowed[i]);
+          >            }
+          >            Need(GetHandleInformation(excluded,out var canaryFlags)&&(canaryFlags&1)!=0,"CANARY_HANDLE");
+          >            Need(UpdateProcThreadAttribute(list,0,new IntPtr(0x20002),std,
+          >                (UIntPtr)(3*IntPtr.Size),IntPtr.Zero,IntPtr.Zero),"HANDLE_ALLOWLIST");
+          >
+          >            stage="CREATE_SUSPENDED";
+          >            env=Marshal.StringToHGlobalUni(environment);
+          >            desktop=Marshal.StringToHGlobalUni("");
+          >            var start=new StartupEx{Attributes=list,Data=new Startup{
+          >                Size=(uint)Marshal.SizeOf<StartupEx>(),Desktop=desktop,Flags=0x100,
+          >                Input=allowed[0],Output=allowed[1],Error=allowed[2]}};
+          >            r.State="CREATE_RESULT_UNKNOWN";
+          >            bool created=CreateProcessAsUserW(guest,exe,new StringBuilder("\""+exe+"\" "+args),
+          >                IntPtr.Zero,IntPtr.Zero,true,0x08080404,env,cwd,ref start,out p);
+          >            int createError=Marshal.GetLastWin32Error();
+          >            if (!created)
+          >            {
+          >                if (p.Process==IntPtr.Zero&&p.Thread==IntPtr.Zero) r.State="NOT_CREATED";
+          >                throw new Win32Exception(createError,"CREATE_PROCESS");
+          >            }
+          >            r.State="CREATED_SUSPENDED";
+          >
+          >            stage="PRE_RESUME";
+          >            uint length=32768;
+          >            var actual=new StringBuilder((int)length);
+          >            Need(QueryFullProcessImageNameW(p.Process,0,actual,ref length),"CHILD_IMAGE");
+          >            r.Image=string.Equals(exe,actual.ToString(),StringComparison.OrdinalIgnoreCase);
+          >            Need(OpenProcessToken(p.Process,8,out childToken),"CHILD_TOKEN");
+          >            r.Token=Standard(childToken,sid)&&Logon(childToken)==Logon(guest);
+          >            r.Job=IsProcessInJob(p.Process,job,out var member)&&member;
+          >            r.Handles=Inherited(p.Process,allowed[0],true)&&Inherited(p.Process,allowed[1],true)&&
+          >                Inherited(p.Process,allowed[2],true)&&Inherited(p.Process,excluded,false);
+          >            if (!r.Image||!r.Token||!r.Job||!r.Handles) throw new InvalidOperationException("PRE_RESUME_REFUSED");
+          >
+          >            foreach (var pipe in new[]{input,output,error,canary}) pipe.DisposeLocalCopyOfClientHandle();
+          >            var challenge=Encoding.ASCII.GetBytes("synthetic-input-v1\n");
+          >            input.Write(challenge,0,challenge.Length);
+          >            input.Dispose();
+          >            input=null;
+          >            outTask=Task.Run(()=>Capture(output));
+          >            errTask=Task.Run(()=>Capture(error));
+          >            Need(ResumeThread(p.Thread)==1,"RESUME_OWNED_CHILD");
+          >            r.Resumed=true;
+          >            r.State="RUNNING";
+          >
+          >            stage="WAIT";
+          >            var clock=Stopwatch.StartNew();
+          >            while (true)
+          >            {
+          >                if (outTask.IsFaulted||errTask.IsFaulted) { r.Failure="CAPTURE_FAILED_OR_LIMIT"; break; }
+          >                uint wait=WaitForSingleObject(p.Process,50);
+          >                if (wait==0) break;
+          >                Need(wait==258,"WAIT_CHILD");
+          >                if (clock.ElapsedMilliseconds>=30000) { r.Failure="CHILD_TIMEOUT"; break; }
+          >            }
+          >        }
+          >        catch (Exception e)
+          >        {
+          >            if (r.Failure==null) r.Failure=stage;
+          >            if (e is Win32Exception native) r.Error=native.NativeErrorCode;
+          >        }
+          >        finally
+          >        {
+          >            var close=Stopwatch.StartNew();
+          >            if (p.Process!=IntPtr.Zero)
+          >            {
+          >                if (WaitForSingleObject(p.Process,0)!=0)
+          >                {
+          >                    bool stopped=r.Job?TerminateJobObject(job,124):TerminateProcess(p.Process,124);
+          >                    if (!stopped) r.Closeout.Add("OWNED_TERMINATION_REQUEST");
+          >                }
+          >                if (WaitForSingleObject(p.Process,5000)==0)
+          >                {
+          >                    if (GetExitCodeProcess(p.Process,out var exit)) r.Exit=exit;
+          >                    else r.Closeout.Add("NATIVE_EXIT_CODE");
+          >                    bool empty=QueryInformationJobObject(job,1,out var counts,
+          >                        Marshal.SizeOf<Accounting>(),IntPtr.Zero)&&counts.Active==0;
+          >                    r.State=empty?"TERMINATED":"TERMINATION_UNCONFIRMED";
+          >                    if (r.Resumed&&counts.Total!=1) r.Closeout.Add("JOB_PROCESS_COUNT");
+          >                }
+          >                else r.State="TERMINATION_UNCONFIRMED";
+          >            }
+          >            else if (r.State!="NOT_CREATED") r.State="TERMINATION_UNCONFIRMED";
+          >
+          >            if (outTask!=null&&errTask!=null)
+          >            {
+          >                try
+          >                {
+          >                    int left=(int)Math.Max(0,5000-close.ElapsedMilliseconds);
+          >                    if (!Task.WaitAll(new Task[]{outTask,errTask},left))
+          >                        throw new IOException("PIPE_DRAIN_TIMEOUT");
+          >                    var utf8=new UTF8Encoding(false,true);
+          >                    var labels=new[]{"STDIN_OK","PROFILE_OK","WORKSPACE_OK","CREATE_DENIED",
+          >                        "OVERWRITE_DENIED","REPLACE_DENIED","DELETE_DENIED","RENAME_DENIED",
+          >                        "DACL_DENIED","REPARSE_CREATE_DENIED","GUEST_COMPLETE","GUEST_STOP"};
+          >                    var lines=utf8.GetString(outTask.Result).Replace("\r\n","\n")
+          >                        .Split('\n',StringSplitOptions.RemoveEmptyEntries);
+          >                    var accepted=new List<string>();
+          >                    foreach (var line in lines)
+          >                    {
+          >                        if (Array.IndexOf(labels,line)<0) throw new InvalidDataException("UNKNOWN_CHILD_LABEL");
+          >                        accepted.Add(line);
+          >                    }
+          >                    r.Labels=accepted.ToArray();
+          >                    string stderr=utf8.GetString(errTask.Result).Replace("\r\n","\n");
+          >                    if (stderr!="STDERR_OK\n") throw new InvalidDataException("STDERR_NOT_VERIFIED");
+          >                    r.Capture="VERIFIED";
+          >                }
+          >                catch
+          >                {
+          >                    r.Capture="INCOMPLETE_OR_REFUSED";
+          >                    r.Closeout.Add("PIPE_EVIDENCE");
+          >                }
+          >            }
+          >            foreach (var pipe in new[]{input,output,error,canary})
+          >            {
+          >                if (pipe==null) continue;
+          >                try
+          >                {
+          >                    pipe.DisposeLocalCopyOfClientHandle();
+          >                    pipe.Dispose();
+          >                }
+          >                catch { r.Closeout.Add("PIPE_HANDLE_CLOSE"); }
+          >            }
+          >            foreach (var h in new[]{childToken,p.Thread,p.Process,job,self})
+          >                if (h!=IntPtr.Zero&&!CloseHandle(h)) r.Closeout.Add("NATIVE_HANDLE_CLOSE");
+          >            if (initialized) DeleteProcThreadAttributeList(list);
+          >            foreach (var ptr in new[]{list,jobPtr,std,env,desktop})
+          >                if (ptr!=IntPtr.Zero) Marshal.FreeHGlobal(ptr);
+          >        }
+          >        return r;
+          >    }
+          >}
+          >'@
+          >
+          >  $stage = 'EXISTING_RIGHTS'
+          >  $rights = [ProbeNative+Rights]::new()
+          >  $rights.Open()
+          >  if ($rights.Missing) {
+          >    $result.Rights = 'REQUIRED_RIGHT_NOT_PRESENT'
+          >    $result['MissingRight'] = $rights.Missing
+          >    throw 'EXISTING_RIGHTS_REFUSED'
+          >  }
+          >  $result.Rights = 'PRESENT_BACKUP_RESTORE_LEASED'
+          >
+          >  $stage = 'ACCOUNT_CREATION'
+          >  $accountName = 'pf' + [guid]::NewGuid().ToString('N').Substring(0,16)
+          >  if ($null -ne [ProbeNative]::AccountSid($accountName)) { throw 'ACCOUNT_EXISTS' }
+          >  $secret = [Security.SecureString]::new()
+          >  foreach ($c in 'aA7!'.ToCharArray()) { $secret.AppendChar($c) }
+          >  $random = [Security.Cryptography.RandomNumberGenerator]::GetBytes(24)
+          >  try {
+          >    $alphabet='0123456789abcdef'
+          >    foreach ($b in $random) {
+          >      $secret.AppendChar($alphabet[$b -shr 4])
+          >      $secret.AppendChar($alphabet[$b -band 15])
+          >    }
+          >  } finally { [Array]::Clear($random,0,$random.Length) }
+          >  $secret.MakeReadOnly()
+          >  $result.GuestAccount='CREATE_RESULT_UNKNOWN'
+          >  $account = New-LocalUser -Name $accountName -Password $secret -Description 'Temporary synthetic preflight'
+          >  $observed = [ProbeNative]::AccountSid($accountName)
+          >  if ($null -eq $account.SID -or $observed -cne $account.SID.Value) { throw 'ACCOUNT_IDENTITY_REFUSED' }
+          >  $accountSid=$observed
+          >  $result.GuestAccount='EXCLUSIVELY_CREATED_AND_BOUND'
+          >  $users=[Security.Principal.SecurityIdentifier]::new('S-1-5-32-545')
+          >  if (-not @(Get-LocalGroupMember -SID $users | Where-Object { $_.SID.Value -ceq $accountSid }).Count) {
+          >    Add-LocalGroupMember -SID $users -Member $account
+          >  }
+          >
+          >  $stage = 'GUEST_LOGON'
+          >  $password = [Runtime.InteropServices.Marshal]::SecureStringToGlobalAllocUnicode($secret)
+          >  try {
+          >    if (-not [ProbeNative]::LogonUserW($accountName,'.',$password,2,0,[ref]$token)) {
+          >      $result.NativeError=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          >      throw 'GUEST_LOGON_REFUSED'
+          >    }
+          >  } finally {
+          >    [Runtime.InteropServices.Marshal]::ZeroFreeGlobalAllocUnicode($password)
+          >    $secret.Dispose()
+          >    $secret=$null
+          >  }
+          >  if (-not [ProbeNative]::Standard($token,$accountSid)) { throw 'STANDARD_GUEST_REFUSED' }
+          >  $result.GuestToken='STANDARD_MEDIUM'
+          >
+          >  $stage = 'PROFILE_CREATION'
+          >  $usersRoot=Join-Path ($env:SystemDrive+'\') 'Users'
+          >  $usersRootId=[ProbeNative]::Identity($usersRoot,$true)
+          >  $candidate=Join-Path $usersRoot $accountName
+          >  if (-not [ProbeNative]::Absent($candidate)) { throw 'PROFILE_PATH_EXISTS' }
+          >  $profileKey='SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList\' + $accountSid
+          >  $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($profileKey)
+          >  if ($null -ne $key) { $key.Dispose(); throw 'PROFILE_RECORD_EXISTS' }
+          >  $pi=[ProbeNative+Profile]::new()
+          >  $pi.Size=[Runtime.InteropServices.Marshal]::SizeOf([type][ProbeNative+Profile])
+          >  $pi.Flags=1
+          >  $pi.User=$accountName
+          >  $profileAttempted=$true
+          >  $result.Profile='CREATE_RESULT_UNKNOWN'
+          >  if (-not [ProbeNative]::LoadUserProfileW($token,[ref]$pi)) {
+          >    $result.NativeError=[Runtime.InteropServices.Marshal]::GetLastWin32Error()
+          >    throw 'PROFILE_LOAD_REFUSED'
+          >  }
+          >  $hive=$pi.Hive
+          >  if ([ProbeNative]::ProfilePath($token) -ine $candidate -or
+          >      [ProbeNative]::Identity($usersRoot,$true) -cne $usersRootId) { throw 'PROFILE_PATH_UNBOUND' }
+          >  $profilePath=$candidate
+          '@
+          Write-StagePart 3 $literal
+          } catch {
+            [Console]::WriteLine('evidence {"Status":"STOP","FirstFailure":"SOURCE_STAGE_PART_3"}')
+            exit 2
+          }
+      - name: Stage source part 4
+        env:
+          STAGE_LEAF: ${{ steps.stage.outputs.leaf }}
+          STAGE_BASE_ID: ${{ steps.stage.outputs.base_id }}
+          STAGE_DIR_ID: ${{ steps.stage.outputs.dir_id }}
+        run: |
+          try {
+          . ([scriptblock]::Create($env:STAGE_SUPPORT))
+          $literal=@'
+          >  $profileRecord=[pscustomobject]@{
+          >    Identity=[ProbeNative]::Identity($profilePath,$true)
+          >    Descriptor=(Read-Descriptor $profilePath $true)
+          >  }
+          >  $result.Profile='EXCLUSIVELY_BOUND_TO_GUEST'
+          >
+          >  $stage = 'DACL_PREPARATION'
+          >  $base=[Environment]::GetFolderPath('ProgramFiles')
+          >  if ($base -ine (Join-Path ($env:SystemDrive+'\') 'Program Files')) { throw 'BASE_PATH_REFUSED' }
+          >  $baseId=[ProbeNative]::Identity($base,$true)
+          >  $root=Join-Path $base ('GuestLaunchPreflight-'+[guid]::NewGuid().ToString('N'))
+          >  $workspaceAttempted=$true
+          >  New-SealedDirectory 'ROOT' $root $account.SID $false
+          >  $sealed=Join-Path $root 'sealed'
+          >  $scratch=Join-Path $root 'scratch'
+          >  New-SealedDirectory 'SEALED' $sealed $account.SID $false
+          >  New-SealedDirectory 'SCRATCH' $scratch $account.SID $true
+          >  $marker=Join-Path $sealed 'marker.txt'
+          >  $stream=[IO.File]::Open($marker,'CreateNew','Write','None')
+          >  try {
+          >    $message=[Text.Encoding]::ASCII.GetBytes('synthetic-marker')
+          >    $stream.Write($message,0,$message.Length)
+          >  } finally { $stream.Dispose() }
+          >  [void](Record-Object 'MARKER' $marker $false)
+          >  Confirm-WorkspaceInventory
+          >  $result.Objects=@($owned | ForEach-Object {
+          >    @{ Object=$_.Label; ExclusiveCreate=$true; IdentityAndDescriptorBound=$true }
+          >  })
+          >  $result.DaclPreparation='VERIFIED'
+          >
+          >  $stage = 'IMAGE_BINDING'
+          >  $exe=[IO.Path]::GetFullPath((Join-Path $PSHOME 'pwsh.exe'))
+          >  if ($exe -notlike ($base+'\PowerShell\*\pwsh.exe') -or $exe -match '["\r\n]') {
+          >    throw 'RUNNER_IMAGE_PATH_REFUSED'
+          >  }
+          >  [void][ProbeNative]::Identity($exe,$false)
+          >  $ancestor=[IO.FileInfo]::new($exe).Directory
+          >  while ($null -ne $ancestor) {
+          >    [void][ProbeNative]::Identity($ancestor.FullName,$true)
+          >    $ancestor=$ancestor.Parent
+          >  }
+          >  $imageLock=[IO.File]::Open($exe,'Open','Read','Read')
+          >  try {
+          >    $child=@'
+          >$ErrorActionPreference='Stop'
+          >$ProgressPreference='SilentlyContinue'
+          >$WarningPreference='Stop'
+          >function Denied([string]$label,[scriptblock]$operation) {
+          >    try { & $operation | Out-Null }
+          >    catch {
+          >        $e=$_.Exception.GetBaseException()
+          >        if ($e -is [UnauthorizedAccessException] -and $e.HResult -eq -2147024891) {
+          >            [Console]::WriteLine($label); return
+          >        }
+          >        throw 'DENIAL_UNVERIFIED'
+          >    }
+          >    throw 'MUTATION_SUCCEEDED'
+          >}
+          >try {
+          >    if ([Console]::ReadLine() -cne 'synthetic-input-v1') { throw 'STDIN' }
+          >    [Console]::WriteLine('STDIN_OK')
+          >    [Console]::Error.WriteLine('STDERR_OK')
+          >    if ([Environment]::GetFolderPath('UserProfile') -ine $env:USERPROFILE) { throw 'PROFILE' }
+          >    [Console]::WriteLine('PROFILE_OK')
+          >    $sealed=Join-Path $env:PREFLIGHT_ROOT 'sealed'
+          >    $scratch=Join-Path $env:PREFLIGHT_ROOT 'scratch'
+          >    $file=Join-Path $sealed 'marker.txt'
+          >    $spare=Join-Path $scratch 'spare.txt'
+          >    if ([IO.File]::ReadAllText($file) -cne 'synthetic-marker') { throw 'READ' }
+          >    $stream=[IO.File]::Open($spare,'CreateNew','Write','None')
+          >    try { $stream.WriteByte(65) } finally { $stream.Dispose() }
+          >    if ([IO.File]::ReadAllText($spare) -cne 'A') { throw 'WRITE' }
+          >    [Console]::WriteLine('WORKSPACE_OK')
+          >    Denied 'CREATE_DENIED' { [IO.File]::Open((Join-Path $sealed 'new.txt'),'CreateNew','Write','None').Dispose() }
+          >    Denied 'OVERWRITE_DENIED' { [IO.File]::WriteAllText($file,'synthetic-change') }
+          >    Denied 'REPLACE_DENIED' { [IO.File]::Replace($spare,$file,$null) }
+          >    Denied 'DELETE_DENIED' { [IO.File]::Delete($file) }
+          >    Denied 'RENAME_DENIED' { [IO.Directory]::Move($sealed,(Join-Path $scratch 'moved')) }
+          >    $d=[IO.DirectoryInfo]::new($sealed)
+          >    $acl=[IO.FileSystemAclExtensions]::GetAccessControl($d)
+          >    $me=[Security.Principal.WindowsIdentity]::GetCurrent()
+          >    try {
+          >        $acl.AddAccessRule([Security.AccessControl.FileSystemAccessRule]::new(
+          >            $me.User,'WriteData','Allow'))
+          >    } finally { $me.Dispose() }
+          >    Denied 'DACL_DENIED' {
+          >        [IO.FileSystemAclExtensions]::SetAccessControl($d,$acl)
+          >    }
+          >    Denied 'REPARSE_CREATE_DENIED' {
+          >        New-Item -ItemType Junction -Path (Join-Path $sealed 'junction') -Target $scratch
+          >    }
+          >    [IO.File]::Delete($spare)
+          >    [Console]::WriteLine('GUEST_COMPLETE')
+          >    exit 0
+          >} catch {
+          >    [Console]::WriteLine('GUEST_STOP')
+          >    exit 2
+          >}
+          >'@
+          >    $encoded=[Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($child))
+          >    $entries=[ordered]@{
+          >      HOMEDRIVE=[IO.Path]::GetPathRoot($profilePath).TrimEnd('\')
+          >      HOMEPATH=$profilePath.Substring(2)
+          >      PATH=[Environment]::SystemDirectory
+          >      PREFLIGHT_ROOT=$root
+          >      SystemDrive=$env:SystemDrive
+          >      SystemRoot=[Environment]::GetFolderPath('Windows')
+          >      TEMP=$scratch; TMP=$scratch; USERPROFILE=$profilePath
+          >      WINDIR=[Environment]::GetFolderPath('Windows')
+          >    }
+          >    $block=(@($entries.Keys | Sort-Object | ForEach-Object { "$_=$($entries[$_])" }) -join [char]0) + [char]0 + [char]0
+          >
+          >    $stage = 'LAUNCH_CALL'
+          >    $result.Launch='HELPER_CALL_PENDING'
+          >    $result.LaunchCount=$null
+          >    $result.Termination='TERMINATION_UNCONFIRMED'
+          >    $launch=[ProbeNative]::Launch($token,$accountSid,$exe,
+          >      "-NoLogo -NoProfile -NonInteractive -EncodedCommand $encoded",$scratch,$block)
+          >    if ($null -eq $launch -or $launch.State -cnotin @('NOT_CREATED','TERMINATED','TERMINATION_UNCONFIRMED')) {
+          >      throw 'LAUNCH_RESULT_UNVERIFIED'
+          >    }
+          >    $result.Launch=$launch.State
+          >    $result.NativeError=$launch.Error
+          >    $result['NativeStage']=$launch.Failure
+          >    $result['NativeCloseout']=@($launch.Closeout)
+          >    $result.ImageBeforeResume=$launch.Image
+          >    $result.TokenBeforeResume=$launch.Token
+          >    $result.JobAtCreation=$launch.Job
+          >    $result.ExplicitHandles=$launch.Handles
+          >    $result.Resumed=$launch.Resumed
+          >    $result.NativeExitCode=$launch.Exit
+          >    $result.Capture=$launch.Capture
+          >    $result.MutationEvidence=@($launch.Labels)
+          >    if ($launch.State -ceq 'TERMINATED') {
+          >      $result.Termination='CONFIRMED'
+          >      $result.LaunchCount=1
+          >    } elseif ($launch.State -ceq 'NOT_CREATED') {
+          >      $result.Termination='NOT_STARTED'
+          >      $result.LaunchCount=0
+          >    }
+          >    if ($launch.Failure) { throw 'NATIVE_LAUNCH_OR_EXECUTION_REFUSED' }
+          >  } finally { $imageLock.Dispose() }
+          >
+          >  $stage = 'MUTATION_EVIDENCE'
+          >  $expected=@('STDIN_OK','PROFILE_OK','WORKSPACE_OK','CREATE_DENIED','OVERWRITE_DENIED',
+          >    'REPLACE_DENIED','DELETE_DENIED','RENAME_DENIED','DACL_DENIED','REPARSE_CREATE_DENIED','GUEST_COMPLETE')
+          >  if ($result.Termination -cne 'CONFIRMED' -or $result.LaunchCount -ne 1 -or
+          >      -not $result.ImageBeforeResume -or -not $result.TokenBeforeResume -or
+          >      -not $result.JobAtCreation -or -not $result.ExplicitHandles -or -not $result.Resumed -or
+          >      $result.NativeExitCode -ne 0 -or $result.Capture -cne 'VERIFIED' -or $launch.Closeout.Count -or
+          >      ($result.MutationEvidence -join '|') -cne ($expected -join '|')) {
+          >    throw 'SYNTHETIC_EVIDENCE_INCOMPLETE'
+          >  }
+          >  Confirm-WorkspaceInventory
+          >  if ([IO.File]::ReadAllText($marker) -cne 'synthetic-marker') { throw 'MARKER_CHANGED' }
+          >  $ready=$true
+          >} catch {
+          >  # Fixed stage codes only. Exception messages and runner paths stay private.
+          >  if ($null -eq $result.FirstFailure) { $result.FirstFailure=$stage }
+          >} finally {
+          >  if ($result.Termination -ceq 'TERMINATION_UNCONFIRMED') {
+          >    $cleanup.Add('OBJECT_CLEANUP_WITHHELD_TERMINATION_UNCONFIRMED')
+          >  } else {
+          >    $profileClean = -not $profileAttempted
+          >    if ($profileAttempted) {
+          >      try {
+          >        if ($hive -eq [IntPtr]::Zero -or $null -eq $profileRecord -or
+          >            [ProbeNative]::Identity($usersRoot,$true) -cne $usersRootId -or
+          >            [ProbeNative]::Identity($profilePath,$true) -cne $profileRecord.Identity -or
+          >            (Read-Descriptor $profilePath $true) -cne $profileRecord.Descriptor) {
+          >          throw 'PROFILE_NOT_OWNED'
+          >        }
+          >        if (-not [ProbeNative]::UnloadUserProfile($token,$hive)) { throw 'PROFILE_UNLOAD' }
+          >        $hive=[IntPtr]::Zero
+          >        $result['ProfileInventoryEntries']=Confirm-ProfileInventory
+          >        if ([ProbeNative]::Identity($profilePath,$true) -cne $profileRecord.Identity -or
+          >            (Read-Descriptor $profilePath $true) -cne $profileRecord.Descriptor -or
+          >            -not [ProbeNative]::DeleteProfileW($accountSid,$profilePath,$null) -or
+          >            -not [ProbeNative]::Absent($profilePath)) { throw 'PROFILE_DELETE_READBACK' }
+          >        $key=[Microsoft.Win32.Registry]::LocalMachine.OpenSubKey($profileKey)
+          >        if ($null -ne $key) { $key.Dispose(); throw 'PROFILE_REGISTRATION_REMAINS' }
+          >        $profileClean=$true
+          >        $result.Profile='DELETED_AND_VERIFIED_ABSENT'
+          >      } catch { $cleanup.Add('PROFILE_CLEANUP_NOT_VERIFIED') }
+          >    }
+          >
+          >    if ($result.GuestAccount -ceq 'CREATE_RESULT_UNKNOWN') {
+          >      $cleanup.Add('ACCOUNT_CLEANUP_WITHHELD_IDENTITY_UNKNOWN')
+          >    } elseif ($accountSid) {
+          >      if (-not $profileClean) { $cleanup.Add('ACCOUNT_CLEANUP_WITHHELD_PROFILE') }
+          >      else {
+          >        try {
+          >          if ([ProbeNative]::AccountSid($accountName) -cne $accountSid) { throw 'ACCOUNT_IDENTITY' }
+          >          Remove-LocalUser -SID ([Security.Principal.SecurityIdentifier]::new($accountSid))
+          >          if ($null -ne [ProbeNative]::AccountSid($accountName)) { throw 'ACCOUNT_DELETE_READBACK' }
+          >          $result.GuestAccount='DELETED_AND_VERIFIED_ABSENT'
+          >        } catch { $cleanup.Add('ACCOUNT_CLEANUP_NOT_VERIFIED') }
+          >      }
+          >    }
+          >
+          >    if ($workspaceAttempted) {
+          >      try {
+          >        if ($owned.Count -ne 4 -or [ProbeNative]::Identity($base,$true) -cne $baseId) {
+          >          throw 'WORKSPACE_OWNERSHIP_INCOMPLETE'
+          >        }
+          >        Confirm-WorkspaceInventory
+          >        for ($i=$owned.Count-1; $i -ge 0; $i--) {
+          >          $entry=$owned[$i]
+          >          Confirm-Object $entry
+          >          if ($entry.Directory) { [IO.Directory]::Delete($entry.Path,$false) }
+          >          else { [IO.File]::Delete($entry.Path) }
+          >          if (-not [ProbeNative]::Absent($entry.Path)) { throw 'WORKSPACE_DELETE_READBACK' }
+          >        }
+          >        $result['WorkspaceCleanup']='DELETED_AND_VERIFIED_ABSENT'
+          >      } catch { $cleanup.Add('WORKSPACE_CLEANUP_NOT_VERIFIED') }
+          >    }
+          >  }
+          >  if ($token -ne [IntPtr]::Zero -and -not [ProbeNative]::CloseHandle($token)) {
+          >    $cleanup.Add('GUEST_TOKEN_CLOSE')
+          >  }
+          >  if ($null -ne $secret) { $secret.Dispose() }
+          >  if ($null -ne $rights) {
+          >    try {
+          >      $issues=@($rights.Restore())
+          >      foreach ($issue in $issues) { $cleanup.Add($issue) }
+          >      $result['PrivilegeRestore']='VERIFIED'
+          >      if ($issues.Count) { $result['PrivilegeRestore']='NOT_VERIFIED' }
+          >    } catch {
+          >      $result['PrivilegeRestore']='NOT_VERIFIED'
+          >      $cleanup.Add('RUNNER_TOKEN_RESTORE')
+          >    }
+          >  }
+          >}
+          >
+          >$result.Cleanup=@($cleanup)
+          >if ($ready -and $cleanup.Count -eq 0 -and $null -eq $result.FirstFailure) {
+          >  $result.Status='PASS_SYNTHETIC_ONLY'
+          >} elseif ($null -eq $result.FirstFailure) {
+          >  $result.FirstFailure='CLOSEOUT'
+          >}
+          >Write-Output ('evidence ' + ($result | ConvertTo-Json -Depth 6 -Compress))
+          >if ($result.Status -cne 'PASS_SYNTHETIC_ONLY') { exit 2 }
+          '@
+          Write-StagePart 4 $literal
+          } catch {
+            [Console]::WriteLine('evidence {"Status":"STOP","FirstFailure":"SOURCE_STAGE_PART_4"}')
+            exit 2
+          }
+      - name: Verify assembly and run one synthetic launch
+        env:
+          STAGE_LEAF: ${{ steps.stage.outputs.leaf }}
+          STAGE_BASE_ID: ${{ steps.stage.outputs.base_id }}
+          STAGE_DIR_ID: ${{ steps.stage.outputs.dir_id }}
+        run: |
+          try {
+          . ([scriptblock]::Create($env:STAGE_SUPPORT))
+          $stage=Confirm-Stage
+          Confirm-Inventory $stage 4
+          $assembled=[IO.MemoryStream]::new(46068)
+          try {
+            for ($i=1;$i -le 4;$i++) {
+              $path=[IO.Path]::Combine($stage,('part-'+$i+'.txt'))
+              [void](Get-StageItem $path $false)
+              $handle=[IO.File]::Open($path,'Open','Read','Read')
+              try {
+                if ($handle.Length -ne $partLengths[$i-1]) { throw 'SOURCE_PART_LENGTH' }
+                $bytes=[byte[]]::new($partLengths[$i-1])
+                $handle.ReadExactly($bytes,0,$bytes.Length)
+              } finally { $handle.Dispose() }
+              Assert-Part $i $bytes
+              $assembled.Write($bytes,0,$bytes.Length)
+            }
+            $source=$assembled.ToArray()
+          } finally { $assembled.Dispose() }
+          [void](Confirm-Stage)
+          Confirm-Inventory $stage 4
+          if ($source.Length -ne 46068 -or
+              (Get-StageHash $source) -cne '4e29016f36cf212dbee30b73d8d0bf5c5c09e63d66b7befe05255e9cb83a0ef2') {
+            throw 'SOURCE_ASSEMBLY_MISMATCH'
+          }
+          $probe=[scriptblock]::Create($utf8.GetString($source))
+          } catch {
+            [Console]::WriteLine('evidence {"Status":"STOP","FirstFailure":"SOURCE_STAGE_ASSEMBLY"}')
+            exit 2
+          }
+          & $probe
